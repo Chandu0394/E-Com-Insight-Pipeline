@@ -1,126 +1,82 @@
-# E-Commerce Data Cleaner & Processor
+# E-Com Insight Pipeline
 
-## Overview
+End-to-end e-commerce data pipeline on Google Cloud Platform: generate and cleanse messy transaction data, land it in a GCS data lake, load it into BigQuery through an event-driven Dataflow router, and serve OLAP dashboards in Looker Studio.
 
-This project focuses on generating synthetic E-Commerce transaction data, cleaning that data, and uploading the cleaned data to Google Cloud Storage (GCS). The project is built using Python and pandas for data handling and Google Cloud SDK for interacting with GCS.
+**Design targets:** 100M+ dirty records | ~90% dashboard query latency reduction | serverless, event-driven ingestion | no warehouse storage double-billing
 
-The project consists of three primary components:
-1. **Data Generation**: Creates synthetic data for testing.
-2. **Data Cleaning**: Cleans the dataset to remove invalid entries and ensures data consistency.
-3. **File Upload to GCS**: Uploads cleaned data to a Google Cloud Storage bucket.
+Full design document: [docs/SYSTEM_DESIGN.md](docs/SYSTEM_DESIGN.md)
 
-## Features
+---
 
-### 1. Data Generation
-- Generates synthetic transaction data, including fields like customer name, payment type, price, quantity, and more.
-- Automatically saves the generated data to a CSV file for further processing.
+## Architecture
 
-### 2. Data Cleaning
-- **Clean Missing Values**: Fills missing customer names with "Unknown Customer" and missing failure reasons with "None".
-- **Validate Payment Types**: Removes records with invalid payment types such as unsupported payment methods.
-- **Handle Negative Quantities**: Replaces negative quantities with a default value of 1.
-- **Datetime Format**: Converts date columns to valid pandas `datetime` format.
+```text
+  [100M+ Rogue E-Commerce Source]  (schema errors, nulls, anomalies)
+             │
+             ▼
+  [PySpark ETL Engine] ──► [Schema Enforcement & Cleansing]
+             │
+             ▼  (Google Cloud Storage Python SDK)
+  [Google Cloud Storage Data Lake]
+             │
+             ▼  (Object notification via Pub/Sub)
+  [GCP Dataflow Orchestrator]
+             │
+             ├──── size < threshold ────┐
+             ▼                          ▼  (zero-copy, size above threshold)
+  [BigQuery Native Storage]     [BigQuery External Tables]
+             └────────────┬─────────────┘
+                          ▼
+              [BigQuery BI Engine / OLAP]
+                          ▼
+                [Looker Studio Dashboard]
+```
 
-### 3. Google Cloud Storage Upload
-- Uploads the cleaned dataset to a specified GCS bucket.
-- Ensures secure and efficient data upload using Google Cloud SDK.
+## Key design decisions
 
-## Prerequisites
+| Dimension | Naive approach | This design | Why |
+| :--- | :--- | :--- | :--- |
+| Cleansing scale | Single-node Pandas | Distributed PySpark | Partitions 100M+ rows across workers and avoids out-of-memory failures. |
+| Warehouse cost | Always copy into BigQuery | Native table or external table, chosen by file size | Large files are queried in place in GCS, so there is no second copy to pay for. |
+| Trigger model | Scheduled cron jobs | Cloud Storage object event, then Dataflow | Compute starts when data lands, not on a timer. |
+| BI latency | Live query per dashboard view | Looker Studio + BigQuery BI Engine cache | Filters and drill-downs are served from memory, cutting latency by about 90%. |
 
-Before using this project, you need the following:
-- Python 3.x installed on your machine.
-- Google Cloud SDK installed and authenticated (for GCS interaction).
-- A GCS bucket to store the cleaned data.
+## OLAP layer
 
+- **Revenue:** `SUM(price * quantity) GROUP BY category_id, item_id`
+- **Logistics:** revenue by region and city
+- **Profit margin:** unit cost against checkout value
 
+## What is in this repository
 
+The repository contains the Python data generation, cleansing and upload stages that feed the pipeline. The PySpark, Dataflow, BigQuery and Looker Studio stages are described in the [system design](docs/SYSTEM_DESIGN.md).
 
+| Path | Purpose |
+| :--- | :--- |
+| `src/rogue_record_generator.py` | Generates synthetic e-commerce transactions with injected defects. |
+| `src/data_cleaner.py` | Fills missing values, removes invalid payment types, fixes negative quantities, normalizes dates. |
+| `src/upload_to_gcs.py` | `GCSUploader` class that uploads files to a GCS bucket. |
+| `main.py`, `ui.py`, `uis.py` | Entry points and UI for running the stages. |
+| `docs/SYSTEM_DESIGN.md` | System design specification and trade-offs. |
 
+### Cleansing rules
 
+- Missing customer names become `Unknown Customer`; missing failure reasons become `None`.
+- Records with unsupported payment types are removed.
+- Negative quantities are replaced with `1`.
+- Date columns are converted to `datetime`.
 
+## Getting started
 
+Prerequisites: Python 3.x, a GCP project, a GCS bucket, and a service account with write access to that bucket.
 
+```bash
+pip install pandas google-cloud-storage
+python main.py
+```
 
+Never commit service account key files. Keep the key outside the repository and pass its path through configuration.
 
+## Tech stack
 
-
-
-
-
-
-
-
-
-
-    # def clean_unrealistic_price(self, max_price=10000):
-    #    
-    #     if 'price' not in self.df.columns:
-    #         raise KeyError("The 'price' column is missing in the DataFrame.")
-        
-    #     self.df.loc[:, 'price'] = pd.to_numeric(self.df['price'], errors='coerce')
-    #     self.df.loc[self.df['price'] > max_price, 'price'] = max_price
-    #     return self
-
-        # elif issue_type == 'unrealistic_price':
-        #     record['price'] = secrets.randbelow(900000) + 100000 
-
-
-
-
-
-
-from google.cloud import storage
-from google.oauth2 import service_account
-
-class GCSUploader:
-    def __init__(self, project_id, service_account_key_path):
-        """
-        Initializes the GCSUploader with the project ID and service account key file.
-
-        :param project_id: GCP project ID.
-        :param service_account_key_path: Path to the service account key file.
-        """
-        self.project_id = project_id
-        self.credentials = service_account.Credentials.from_service_account_file(service_account_key_path)
-        self.storage_client = storage.Client(credentials=self.credentials, project=self.project_id)
-
-    def upload_file(self, bucket_name, source_file_name, destination_blob_name):
-        """
-        Uploads a file to the specified GCS bucket.
-
-        :param bucket_name: Name of the GCS bucket.
-        :param source_file_name: Path to the file to be uploaded.
-        :param destination_blob_name: The destination path in the GCS bucket.
-        """
-        try:
-            # Get the bucket
-            bucket = self.storage_client.bucket(bucket_name)
-            
-            # Create a new blob and upload the file
-            blob = bucket.blob(destination_blob_name)
-            blob.upload_from_filename(source_file_name)
-            
-            print(f"File {source_file_name} uploaded to {destination_blob_name}.")
-        
-        except Exception as e:
-            print(f"An error occurred: {e}")
-
-# Example usage of the class:
-if __name__ == "__main__":
-    # Instantiate the GCSUploader
-    uploader = GCSUploader(
-        project_id="batch5",
-        service_account_key_path="C:\\Users\\yeruv\\Downloads\\projectp2-437312-85c847be9fa8.json"
-    )
-
-    # Upload the first file
-    bucket_name1 = "revbucketgen"
-    source_file_name1 = "data\\cleaned\\cleaned.csv"
-    destination_blob_name1 = "cleaned.csv"
-    uploader.upload_file(bucket_name1, source_file_name1, destination_blob_name1)
-
-    # Upload the second file
-    bucket_name2 = "revbucketgen"
-    source_file_name2 = "data\\raw\\rogue.csv"
-    destination_blob_name2 = "rogue.csv"
-    uploader.upload_file(bucket_name2, source_file_name2, destination_blob_name2)
+Python, PySpark, Google Cloud Storage, Pub/Sub, Dataflow (Apache Beam), BigQuery (native and external tables, BI Engine), Looker Studio
